@@ -1,0 +1,535 @@
+/* PlanSummary.module.css  –  Financial Overview page */
+
+/* ── Page shell ──────────────────────────────────────────────────────────── */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 4px 0 40px;
+  max-width: 1100px;
+}
+
+/* ── Top action bar ──────────────────────────────────────────────────────── */
+.topBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.planNameWrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.planName {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.planBadge {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 3px 9px;
+  border-radius: 20px;
+  background: #0f172a;
+  color: #fff;
+}
+
+.topActions {
+  display: flex;
+  gap: 8px;
+}
+
+.ghostBtn {
+  padding: 7px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  color: #475569;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.ghostBtn:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.ghostBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── Journey chart card ──────────────────────────────────────────────────── */
+.chartCard {
+  background: #fff;
+  border: 1px solid #e8edf2;
+  border-radius: 14px;
+  padding: 24px 24px 20px;
+}
+
+.chartCardHead {
+  margin-bottom: 16px;
+}
+
+.chartLabel {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+/* Projection stat strip below chart */
+.projStrip {
+  display: flex;
+  gap: 0;
+  margin-top: 20px;
+  border-top: 1px solid #f1f5f9;
+  padding-top: 16px;
+  flex-wrap: wrap;
+}
+
+.projStat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 28px 0 0;
+  min-width: 140px;
+}
+.projStat span {
+  font-size: 11px;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.projStat strong {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.projStat em {
+  font-size: 11px;
+  color: #94a3b8;
+  font-style: normal;
+}
+
+/* ── Empty chart state ───────────────────────────────────────────────────── */
+.emptyChart {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 60px 24px;
+  text-align: center;
+  gap: 10px;
+}
+
+.emptyIcon {
+  font-size: 40px;
+  opacity: 0.4;
+}
+
+.emptyChart h3 {
+  font-size: 17px;
+  font-weight: 600;
+  color: #1e293b;
+  margin: 0;
+}
+
+.emptyChart p {
+  font-size: 13px;
+  color: #64748b;
+  max-width: 360px;
+  margin: 0;
+}
+
+.setupBtn {
+  margin-top: 8px;
+  padding: 10px 22px;
+  background: #0f172a;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.setupBtn:hover { background: #1e293b; }
+
+/* ── Retirement / Longevity age cards ───────────────────────────────────── */
+.ageCards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.ageCard {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: #fff;
+  border: 1px solid #e8edf2;
+  border-radius: 12px;
+  padding: 18px 20px;
+}
+
+.ageIcon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ageInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.ageLabel {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.ageValue {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.ageYear {
+  font-size: 13px;
+  font-weight: 400;
+  color: #64748b;
+  font-style: normal;
+}
+
+.ageEdit {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: #94a3b8;
+  transition: color 0.15s, background 0.15s;
+  flex-shrink: 0;
+}
+.ageEdit:hover { color: #475569; background: #f8fafc; }
+
+/* ── Stats strip ─────────────────────────────────────────────────────────── */
+.statsStrip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+
+.statChip {
+  background: #fff;
+  border: 1px solid #e8edf2;
+  border-radius: 12px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.statChipLabel {
+  font-size: 11px;
+  color: #94a3b8;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.statChipValue {
+  font-size: 20px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.statChipSub {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* ── Completion grid ─────────────────────────────────────────────────────── */
+.completionGrid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+}
+
+/* Dark hero card */
+.completionHero {
+  background: #0f172a;
+  border-radius: 14px;
+  padding: 24px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #fff;
+  grid-column: span 1;
+}
+
+.completionRingWrap {
+  margin-bottom: 4px;
+}
+
+.completionEyebrow {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255,255,255,0.45);
+}
+
+.completionHeadline {
+  font-size: 18px;
+  font-weight: 700;
+  color: #fff;
+  margin: 0;
+  line-height: 1.3;
+}
+
+.completionSub {
+  font-size: 12px;
+  color: rgba(255,255,255,0.45);
+  margin: 4px 0 0;
+  line-height: 1.5;
+}
+
+/* Section cards */
+.sectionCard {
+  background: #fff;
+  border: 1px solid #e8edf2;
+  border-radius: 14px;
+  padding: 18px 20px;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sectionCard:hover {
+  border-color: #cbd5e1;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.05);
+}
+
+.scTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.scIcon {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.scProgress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.scPct {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.scTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+  margin: 0;
+}
+
+.scDesc {
+  font-size: 12px;
+  color: #64748b;
+  margin: 0;
+  line-height: 1.5;
+}
+
+/* ── Tooltip ─────────────────────────────────────────────────────────────── */
+.tooltip {
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 16px;
+  box-shadow: 0 4px 20px rgba(0,0,0,0.10);
+  min-width: 200px;
+}
+
+.ttYear {
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  margin: 0 0 8px;
+}
+
+.ttRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  font-size: 12px;
+  color: #64748b;
+  margin: 3px 0;
+}
+
+.ttRow strong { color: #0f172a; font-weight: 600; }
+.ttGreen { color: #10b981 !important; }
+.ttRed   { color: #ef4444 !important; }
+
+.ttTag {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: #3b82f6;
+  font-weight: 600;
+}
+
+/* ── Utility colors ──────────────────────────────────────────────────────── */
+.red  { color: #ef4444 !important; }
+.green { color: #10b981 !important; }
+
+/* ── Skeleton loader ─────────────────────────────────────────────────────── */
+.skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0;
+}
+
+.skBar {
+  background: linear-gradient(90deg, #f1f5f9 25%, #e8edf2 50%, #f1f5f9 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s infinite;
+  border-radius: 10px;
+}
+
+.skRow {
+  display: flex;
+  gap: 14px;
+}
+
+@keyframes shimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* ── Error state ─────────────────────────────────────────────────────────── */
+.errorState {
+  padding: 40px;
+  text-align: center;
+  color: #ef4444;
+  background: #fff;
+  border-radius: 14px;
+  border: 1px solid #fee2e2;
+}
+
+.errorState button {
+  margin-top: 12px;
+  padding: 8px 18px;
+  background: #0f172a;
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+/* ── Add Event Modal ─────────────────────────────────────────────────────── */
+.modalOverlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.modal {
+  background: #fff;
+  border-radius: 16px;
+  padding: 32px;
+  width: 480px;
+  max-width: 90vw;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.15);
+}
+
+.modal h3 {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0 0 6px;
+}
+
+.modalSub {
+  font-size: 13px;
+  color: #64748b;
+  margin: 0 0 20px;
+}
+
+.eventGrid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+.eventChip {
+  padding: 10px 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  font-size: 11px;
+  font-weight: 500;
+  color: #475569;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.15s, border-color 0.15s;
+}
+.eventChip:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.modalClose {
+  width: 100%;
+  padding: 11px;
+  background: #0f172a;
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ── Responsive ──────────────────────────────────────────────────────────── */
+@media (max-width: 900px) {
+  .statsStrip        { grid-template-columns: repeat(2, 1fr); }
+  .completionGrid    { grid-template-columns: repeat(2, 1fr); }
+  .ageCards          { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 600px) {
+  .statsStrip        { grid-template-columns: 1fr 1fr; }
+  .completionGrid    { grid-template-columns: 1fr; }
+}

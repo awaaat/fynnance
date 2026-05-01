@@ -1,0 +1,1451 @@
+﻿
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\__init__.py =====
+
+
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\admin.py =====
+
+from django.contrib import admin
+
+# Register your models here.
+
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\apps.py =====
+
+from django.apps import AppConfig
+
+
+class FinancialPlanConfig(AppConfig):
+    # Must match the full Python import path from the project root.
+    # Since manage.py lives in backend/ and the app is at
+    # backend/my_financial_plan/financial_plan/, the dotted path is:
+    name = 'my_financial_plan.financial_plan'
+    label = 'financial_plan'   # short label used for DB table prefixes etc.
+    verbose_name = 'My Financial Plan'
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\models\models.py =====
+
+"""
+models.py  â€“  Fynnances: My Financial Plan
+============================================
+All tables needed for the Financial Overview (Plan Summary) and future
+plan sections.  Every model is tied to the Django User via FK so that
+multiple users can have independent plans.
+
+Mathematical foundations used
+â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+â€¢ Net-worth projection    : FV = PV Ã— (1+r)^n  (compound growth per asset class)
+â€¢ Retirement corpus check : PV of annuity  PMT Ã— [1-(1+r)^-n] / r
+â€¢ Longevity survival curve: simplified Gompertz model (age 87 default)
+â€¢ Savings-rate adequacy   : monthly_surplus / monthly_income
+â€¢ Debt-to-income (DTI)    : total_monthly_debt_payments / gross_monthly_income
+â€¢ Net-worth trajectory    : iterative year-by-year simulation stored as JSON
+"""
+
+from django.db import models
+from django.contrib.auth import get_user_model
+from django.core.validators import MinValueValidator, MaxValueValidator
+import json
+
+User = get_user_model()
+
+
+# â”€â”€â”€ 1. User Profile & Demographics â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class UserProfile(models.Model):
+    """
+    Core personal details required for projection maths.
+    birth_year + current_year â†’ current age â†’ years to retirement â†’ FV horizon.
+    """
+    GENDER_CHOICES = [('M', 'Male'), ('F', 'Female'), ('O', 'Other')]
+    MARITAL_CHOICES = [
+        ('single', 'Single'),
+        ('married', 'Married'),
+        ('partnered', 'Partnered'),
+        ('divorced', 'Divorced'),
+        ('widowed', 'Widowed'),
+    ]
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='plan_profile')
+    birth_year = models.PositiveIntegerField(help_text="Used to calculate current age and projection horizon")
+    birth_month = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1), MaxValueValidator(12)])
+    gender = models.CharField(max_length=1, choices=GENDER_CHOICES, default='O')
+    marital_status = models.CharField(max_length=12, choices=MARITAL_CHOICES, default='single')
+    state_of_residence = models.CharField(max_length=64, blank=True)
+    country = models.CharField(max_length=64, default='United States')
+
+    # Retirement intent
+    planned_retirement_age = models.DecimalField(
+        max_digits=5, decimal_places=1, default=67.0,
+        help_text="e.g. 67.0 means age 67 years 0 months"
+    )
+    planned_retirement_year = models.PositiveIntegerField(null=True, blank=True)
+
+    # Longevity â€” used for annuity PV horizon
+    longevity_age = models.PositiveIntegerField(
+        default=87,
+        help_text="Planning age (life expectancy upper bound).  Default 87 (US Social Security actuarial table median + buffer)"
+    )
+
+    # Partner / spouse (for joint plans)
+    partner_birth_year = models.PositiveIntegerField(null=True, blank=True)
+    partner_planned_retirement_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    partner_longevity_age = models.PositiveIntegerField(null=True, blank=True)
+
+    plan_name = models.CharField(max_length=128, default='My Financial Plan')
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'User Profile'
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.plan_name}"
+
+
+# â”€â”€â”€ 2. Rate Assumptions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class RateAssumptions(models.Model):
+    """
+    User-editable macroeconomic assumptions fed into every projection.
+
+    Key rates (all in % per year, stored as Decimal):
+    â€¢ portfolio_return_rate   : r in FV = PV(1+r)^n
+    â€¢ inflation_rate          : deflates nominal values for real projections
+    â€¢ real_return_rate        : â‰ˆ (1+nominal)/(1+inflation) - 1  (Fisher)
+    â€¢ social_security_cola    : COLA applied to SS benefit stream
+    â€¢ property_appreciation   : r for real-estate FV
+    â€¢ salary_growth_rate      : used to project future income
+    """
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='rate_assumptions')
+
+    # Portfolio / investment
+    portfolio_return_rate = models.DecimalField(max_digits=5, decimal_places=2, default=7.00,
+        help_text="Expected nominal annual return on investment portfolio (%)")
+    bond_return_rate = models.DecimalField(max_digits=5, decimal_places=2, default=4.00)
+    equity_return_rate = models.DecimalField(max_digits=5, decimal_places=2, default=9.00)
+
+    # Macro
+    inflation_rate = models.DecimalField(max_digits=5, decimal_places=2, default=2.50,
+        help_text="General price inflation (%/yr).  Used to convert nominalâ†’real.")
+    social_security_cola = models.DecimalField(max_digits=5, decimal_places=2, default=2.00,
+        help_text="Cost-of-living adjustment applied to Social Security benefit")
+
+    # Real estate
+    property_appreciation_rate = models.DecimalField(max_digits=5, decimal_places=2, default=3.50)
+
+    # Income
+    salary_growth_rate = models.DecimalField(max_digits=5, decimal_places=2, default=3.00)
+
+    # Tax
+    effective_income_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=22.00)
+    capital_gains_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=15.00)
+
+    is_complete = models.BooleanField(default=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Rate Assumptions'
+
+    def __str__(self):
+        return f"{self.user.email} â€“ Rates"
+
+
+# â”€â”€â”€ 3. Assets & Debts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class AssetAccount(models.Model):
+    """
+    Any savings / investment / retirement account.
+
+    Projection math per account:
+      FV_account = balance Ã— (1 + r_account)^n  + PMT Ã— [(1+r)^n - 1] / r
+    where PMT = monthly_contribution Ã— 12.
+    """
+    ACCOUNT_TYPES = [
+        ('checking',        'Checking Account'),
+        ('savings',         'Savings Account'),
+        ('brokerage',       'Brokerage / Taxable'),
+        ('401k',            '401(k)'),
+        ('roth_401k',       'Roth 401(k)'),
+        ('ira',             'Traditional IRA'),
+        ('roth_ira',        'Roth IRA'),
+        ('403b',            '403(b)'),
+        ('pension',         'Pension'),
+        ('hsa',             'HSA'),
+        ('529',             '529 Education'),
+        ('crypto',          'Cryptocurrency'),
+        ('other',           'Other'),
+    ]
+    OWNER_CHOICES = [('self', 'Me'), ('partner', 'Partner'), ('joint', 'Joint')]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='asset_accounts')
+    name = models.CharField(max_length=128)
+    account_type = models.CharField(max_length=24, choices=ACCOUNT_TYPES)
+    owner = models.CharField(max_length=8, choices=OWNER_CHOICES, default='self')
+
+    # Balances
+    current_balance = models.DecimalField(max_digits=14, decimal_places=2, default=0)
+    monthly_contribution = models.DecimalField(max_digits=10, decimal_places=2, default=0,
+        help_text="Regular monthly contribution (PMT in FV formula)")
+    employer_match_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0,
+        help_text="Employer match as % of contribution (for 401k-style accounts)")
+
+    # Return override (if None, use RateAssumptions.portfolio_return_rate)
+    custom_return_rate = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    # Withdrawal plan (retirement phase)
+    withdrawal_start_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    monthly_withdrawal = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+
+    institution = models.CharField(max_length=128, blank=True)
+    notes = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-current_balance']
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name} ({self.account_type})"
+
+
+class Debt(models.Model):
+    """
+    Liabilities.  Each debt reduces net worth and generates monthly cash outflow.
+
+    Amortisation math:
+      monthly_payment = P Ã— r(1+r)^n / [(1+r)^n - 1]
+    where r = annual_rate/12, n = remaining_months.
+    """
+    DEBT_TYPES = [
+        ('mortgage',       'Mortgage'),
+        ('home_equity',    'Home Equity Loan / HELOC'),
+        ('auto',           'Auto Loan'),
+        ('student',        'Student Loan'),
+        ('credit_card',    'Credit Card'),
+        ('personal',       'Personal Loan'),
+        ('medical',        'Medical Debt'),
+        ('business',       'Business Loan'),
+        ('other',          'Other'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='debts')
+    name = models.CharField(max_length=128)
+    debt_type = models.CharField(max_length=16, choices=DEBT_TYPES)
+
+    original_balance = models.DecimalField(max_digits=14, decimal_places=2)
+    current_balance = models.DecimalField(max_digits=14, decimal_places=2)
+    annual_interest_rate = models.DecimalField(max_digits=5, decimal_places=2,
+        help_text="APR (%). Used for amortisation schedule.")
+    minimum_monthly_payment = models.DecimalField(max_digits=10, decimal_places=2)
+    remaining_months = models.PositiveIntegerField(null=True, blank=True)
+
+    # For mortgage: link to property
+    linked_property_id = models.PositiveIntegerField(null=True, blank=True)
+
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-current_balance']
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name}"
+
+
+# â”€â”€â”€ 4. Real Estate â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class Property(models.Model):
+    """
+    Real-estate holdings.
+
+    Projection: FV_property = current_value Ã— (1 + appreciation_rate)^n
+    Equity = FV_property - remaining_mortgage_balance(n)
+    """
+    PROPERTY_TYPES = [
+        ('primary_home',  'Primary Residence'),
+        ('vacation',      'Vacation Home'),
+        ('rental',        'Rental Property'),
+        ('commercial',    'Commercial Property'),
+        ('land',          'Land'),
+        ('other',         'Other'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='properties')
+    name = models.CharField(max_length=128, help_text="e.g. 'Main Street Home'")
+    property_type = models.CharField(max_length=16, choices=PROPERTY_TYPES)
+
+    purchase_price = models.DecimalField(max_digits=14, decimal_places=2)
+    purchase_year = models.PositiveIntegerField()
+    current_value = models.DecimalField(max_digits=14, decimal_places=2)
+
+    # Override global appreciation rate
+    custom_appreciation_rate = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    # Rental income
+    monthly_rental_income = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    monthly_rental_expenses = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+
+    # Planned events
+    planned_sale_year = models.PositiveIntegerField(null=True, blank=True)
+    planned_sale_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name_plural = 'Properties'
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name}"
+
+
+# â”€â”€â”€ 5. Income Streams â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class IncomeStream(models.Model):
+    """
+    All income sources.  Each has start/end ages for projection windowing.
+
+    Annual income projected: amount Ã— (1 + growth_rate)^(year - start_year)
+    """
+    INCOME_TYPES = [
+        ('salary',          'Salary / Wages'),
+        ('self_employment', 'Self-Employment'),
+        ('rental',          'Rental Income'),
+        ('social_security', 'Social Security'),
+        ('pension',         'Pension'),
+        ('annuity',         'Annuity'),
+        ('dividend',        'Dividends'),
+        ('business',        'Business Income'),
+        ('other',           'Other'),
+    ]
+    FREQUENCY = [
+        ('monthly',  'Monthly'),
+        ('annual',   'Annual'),
+        ('one_time', 'One-Time'),
+    ]
+    OWNER_CHOICES = [('self', 'Me'), ('partner', 'Partner')]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='income_streams')
+    name = models.CharField(max_length=128)
+    income_type = models.CharField(max_length=20, choices=INCOME_TYPES)
+    owner = models.CharField(max_length=8, choices=OWNER_CHOICES, default='self')
+
+    amount = models.DecimalField(max_digits=12, decimal_places=2,
+        help_text="Amount per frequency period (gross, pre-tax)")
+    frequency = models.CharField(max_length=10, choices=FREQUENCY, default='monthly')
+
+    # Projection window
+    start_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True,
+        help_text="Age at which this income starts (null = now)")
+    end_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True,
+        help_text="Age at which this income ends (null = longevity age)")
+
+    # Growth
+    custom_growth_rate = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True,
+        help_text="Override global salary_growth_rate for this stream")
+
+    # Social Security specifics
+    ss_benefit_age_62 = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    ss_benefit_age_67 = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    ss_benefit_age_70 = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    ss_claim_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    is_taxable = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name}"
+
+
+# â”€â”€â”€ 6. Expenses â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class ExpenseItem(models.Model):
+    """
+    Recurring and one-off expenses.
+
+    Real expense projection: amount Ã— (1 + inflation)^n  (inflation-adjusted)
+    Healthcare costs modelled separately with higher growth (medical CPI ~5%/yr).
+    """
+    EXPENSE_TYPES = [
+        ('housing',       'Housing'),
+        ('food',          'Food & Dining'),
+        ('transport',     'Transportation'),
+        ('healthcare',    'Healthcare & Insurance'),
+        ('education',     'Education'),
+        ('entertainment', 'Entertainment'),
+        ('travel',        'Travel'),
+        ('clothing',      'Clothing'),
+        ('personal_care', 'Personal Care'),
+        ('subscriptions', 'Subscriptions'),
+        ('charity',       'Charitable Giving'),
+        ('taxes',         'Taxes'),
+        ('other',         'Other'),
+    ]
+    FREQUENCY = [
+        ('monthly',  'Monthly'),
+        ('annual',   'Annual'),
+        ('one_time', 'One-Time'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='expenses')
+    name = models.CharField(max_length=128)
+    expense_type = models.CharField(max_length=20, choices=EXPENSE_TYPES)
+
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    frequency = models.CharField(max_length=10, choices=FREQUENCY, default='monthly')
+
+    # Projection window
+    start_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    end_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    # Healthcare-specific inflation override
+    custom_inflation_rate = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+
+    is_retirement_expense = models.BooleanField(default=False,
+        help_text="If True, this expense only applies post-retirement")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name}"
+
+
+# â”€â”€â”€ 7. Money Flows (Transfers / Contributions / Withdrawals) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class MoneyFlow(models.Model):
+    """
+    Planned future cash movements â€” contributions, withdrawals, transfers.
+
+    Examples: "Start withdrawing $3k/mo from IRA at 70",
+              "Contribute max to 401k until retirement"
+    """
+    FLOW_TYPES = [
+        ('contribution',   'Contribution'),
+        ('withdrawal',     'Withdrawal'),
+        ('transfer',       'Transfer Between Accounts'),
+        ('rmd',            'Required Minimum Distribution'),
+        ('rebalance',      'Portfolio Rebalance'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='money_flows')
+    name = models.CharField(max_length=128)
+    flow_type = models.CharField(max_length=14, choices=FLOW_TYPES)
+
+    from_account = models.ForeignKey(AssetAccount, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='outflows')
+    to_account = models.ForeignKey(AssetAccount, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='inflows')
+
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    frequency = models.CharField(max_length=10,
+        choices=[('monthly','Monthly'),('annual','Annual'),('one_time','One-Time')],
+        default='monthly')
+
+    start_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    end_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.name}"
+
+
+# â”€â”€â”€ 8. Estate Planning â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class EstatePlan(models.Model):
+    """
+    High-level estate planning data.
+    Net estate = net_worth(longevity_age) - estate_taxes - bequests
+    """
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='estate_plan')
+
+    has_will = models.BooleanField(default=False)
+    has_trust = models.BooleanField(default=False)
+    has_power_of_attorney = models.BooleanField(default=False)
+    has_healthcare_directive = models.BooleanField(default=False)
+
+    # Legacy targets
+    target_bequest_amount = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True,
+        help_text="Total amount the user wishes to leave to heirs")
+    charitable_giving_pct = models.DecimalField(max_digits=5, decimal_places=2, default=0,
+        help_text="% of estate to donate")
+
+    notes = models.TextField(blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ Estate Plan"
+
+
+# â”€â”€â”€ 9. Net Worth Projection Snapshot â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class NetWorthProjection(models.Model):
+    """
+    Pre-computed year-by-year net worth projection stored as JSON.
+    Recomputed whenever any input model changes (via signals or API call).
+
+    Each data point:
+    {
+      "year": 2026,
+      "age": 30.5,
+      "total_assets": 285000,
+      "total_liabilities": 187000,
+      "net_worth": 98000,
+      "investment_assets": 85000,
+      "real_estate_equity": 63000,
+      "liquid_assets": 14000,
+      "total_income": 74400,
+      "total_expenses": 58200,
+      "annual_surplus": 16200,
+      "is_retirement_year": false
+    }
+
+    Algorithm (per year n, starting from current year):
+    1. Grow each AssetAccount: bal_n = bal_{n-1}*(1+r) + contributions
+    2. Amortise each Debt: bal_n = amortise(bal_{n-1}, rate, payment)
+    3. Apply MoneyFlows (withdrawals reduce asset, contributions add)
+    4. Apply RMDs from age 73 (SECURE Act 2.0)
+    5. Grow each Property: val_n = val_{n-1}*(1+appreciation)
+    6. Net worth = sum(assets) - sum(debts)
+    """
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='nw_projection')
+    projection_data = models.JSONField(default=list,
+        help_text="List of annual net-worth data-points from today to longevity_age")
+
+    # Summary statistics derived from projection
+    projected_retirement_net_worth = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    projected_peak_net_worth = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    projected_peak_year = models.PositiveIntegerField(null=True, blank=True)
+    retirement_success_probability = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True,
+        help_text="Monte Carlo success rate (%) â€” portfolio survives to longevity_age")
+
+    # Flags
+    portfolio_depleted = models.BooleanField(default=False,
+        help_text="True if projection shows portfolio going to zero before longevity_age")
+    depletion_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    computed_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ NW Projection (computed {self.computed_at:%Y-%m-%d})"
+
+
+# â”€â”€â”€ 10. Plan Section Completion Tracker â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class PlanSectionCompletion(models.Model):
+    """
+    Tracks how complete each section of the user's financial plan is.
+    Mirrors the Boldin completion-card UI.
+
+    completed_items / total_items â†’ progress ring percentage.
+    """
+    SECTIONS = [
+        ('linked_accounts',    'Linked Accounts'),
+        ('assets_liabilities', 'Assets & Liabilities'),
+        ('property',           'Property & Real Estate'),
+        ('income',             'Income Streams'),
+        ('spending',           'Spending & Insurance'),
+        ('cash_flows',         'Cash Flow Projections'),
+        ('wealth_transfer',    'Wealth Transfer'),
+        ('return_assumptions', 'Return Assumptions'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='plan_sections')
+    section_id = models.CharField(max_length=32, choices=SECTIONS)
+
+    total_items = models.PositiveIntegerField(default=0)
+    completed_items = models.PositiveIntegerField(default=0)
+    is_complete = models.BooleanField(default=False)
+
+    last_updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('user', 'section_id')
+
+    def completion_pct(self):
+        if self.total_items == 0:
+            return 0
+        return round((self.completed_items / self.total_items) * 100)
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.section_id} ({self.completed_items}/{self.total_items})"
+
+
+# â”€â”€â”€ 11. Life Events â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class LifeEvent(models.Model):
+    """
+    Significant future events that affect the projection.
+    Examples: marriage, child, home purchase, job change, inheritance.
+    """
+    EVENT_TYPES = [
+        ('retirement',   'Retirement'),
+        ('marriage',     'Marriage'),
+        ('divorce',      'Divorce'),
+        ('child',        'Child / Dependent'),
+        ('home_buy',     'Home Purchase'),
+        ('home_sell',    'Home Sale'),
+        ('inheritance',  'Inheritance'),
+        ('job_change',   'Job Change'),
+        ('education',    'Education Expense'),
+        ('medical',      'Major Medical Event'),
+        ('business',     'Business Start / Sale'),
+        ('custom',       'Custom Event'),
+    ]
+
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='life_events')
+    event_type = models.CharField(max_length=16, choices=EVENT_TYPES)
+    label = models.CharField(max_length=128)
+    event_year = models.PositiveIntegerField()
+    event_age = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+
+    # Financial impact
+    one_time_amount = models.DecimalField(max_digits=14, decimal_places=2, default=0,
+        help_text="Positive = inflow (inheritance), Negative = outflow (tuition)")
+    monthly_impact = models.DecimalField(max_digits=10, decimal_places=2, default=0,
+        help_text="Recurring monthly cash-flow change starting from event year")
+    impact_duration_years = models.PositiveIntegerField(null=True, blank=True)
+
+    notes = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['event_year']
+
+    def __str__(self):
+        return f"{self.user.email} â€“ {self.label} ({self.event_year})"
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\serializers.py =====
+
+"""
+serializers.py  â€“  Fynnances: My Financial Plan
+"""
+
+from rest_framework import serializers
+from .models.models import (
+    UserProfile, RateAssumptions, AssetAccount, Debt,
+    Property, IncomeStream, ExpenseItem, MoneyFlow,
+    EstatePlan, NetWorthProjection, PlanSectionCompletion, LifeEvent,
+)
+
+
+class UserProfileSerializer(serializers.ModelSerializer):
+    current_age = serializers.SerializerMethodField()
+    years_to_retirement = serializers.SerializerMethodField()
+    years_in_retirement = serializers.SerializerMethodField()
+
+    class Meta:
+        model = UserProfile
+        exclude = ['user']
+
+    def get_current_age(self, obj):
+        from datetime import date
+        today = date.today()
+        age = today.year - obj.birth_year
+        if today.month < obj.birth_month:
+            age -= 1
+        return round(age + (today.month / 12), 1)
+
+    def get_years_to_retirement(self, obj):
+        current_age = self.get_current_age(obj)
+        return max(0, round(float(obj.planned_retirement_age) - current_age, 1))
+
+    def get_years_in_retirement(self, obj):
+        return max(0, obj.longevity_age - float(obj.planned_retirement_age))
+
+
+class RateAssumptionsSerializer(serializers.ModelSerializer):
+    real_return_rate = serializers.SerializerMethodField()
+
+    class Meta:
+        model = RateAssumptions
+        exclude = ['user']
+
+    def get_real_return_rate(self, obj):
+        """Fisher equation: real = (1+nominal)/(1+inflation) - 1"""
+        nominal = float(obj.portfolio_return_rate) / 100
+        inflation = float(obj.inflation_rate) / 100
+        real = ((1 + nominal) / (1 + inflation) - 1) * 100
+        return round(real, 2)
+
+
+class AssetAccountSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AssetAccount
+        exclude = ['user']
+
+
+class DebtSerializer(serializers.ModelSerializer):
+    monthly_interest = serializers.SerializerMethodField()
+    payoff_year = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Debt
+        exclude = ['user']
+
+    def get_monthly_interest(self, obj):
+        return round(float(obj.current_balance) * float(obj.annual_interest_rate) / 100 / 12, 2)
+
+    def get_payoff_year(self, obj):
+        from datetime import date
+        if obj.remaining_months:
+            return date.today().year + (obj.remaining_months // 12)
+        return None
+
+
+class PropertySerializer(serializers.ModelSerializer):
+    current_equity = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Property
+        exclude = ['user']
+
+    def get_current_equity(self, obj):
+        # Simplified: would subtract linked mortgage balance in production
+        return float(obj.current_value) - float(obj.purchase_price) * 0.8
+
+
+class IncomeStreamSerializer(serializers.ModelSerializer):
+    annual_amount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = IncomeStream
+        exclude = ['user']
+
+    def get_annual_amount(self, obj):
+        if obj.frequency == 'monthly':
+            return float(obj.amount) * 12
+        elif obj.frequency == 'annual':
+            return float(obj.amount)
+        return float(obj.amount)
+
+
+class ExpenseItemSerializer(serializers.ModelSerializer):
+    annual_amount = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ExpenseItem
+        exclude = ['user']
+
+    def get_annual_amount(self, obj):
+        if obj.frequency == 'monthly':
+            return float(obj.amount) * 12
+        elif obj.frequency == 'annual':
+            return float(obj.amount)
+        return float(obj.amount)
+
+
+class MoneyFlowSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = MoneyFlow
+        exclude = ['user']
+
+
+class EstatePlanSerializer(serializers.ModelSerializer):
+    completion_pct = serializers.SerializerMethodField()
+
+    class Meta:
+        model = EstatePlan
+        exclude = ['user']
+
+    def get_completion_pct(self, obj):
+        fields = [obj.has_will, obj.has_trust, obj.has_power_of_attorney, obj.has_healthcare_directive]
+        completed = sum(1 for f in fields if f)
+        return round((completed / len(fields)) * 100)
+
+
+class NetWorthProjectionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = NetWorthProjection
+        exclude = ['user']
+
+
+class PlanSectionCompletionSerializer(serializers.ModelSerializer):
+    completion_pct = serializers.SerializerMethodField()
+    label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PlanSectionCompletion
+        fields = '__all__'
+
+    def get_completion_pct(self, obj):
+        return obj.completion_pct()
+
+    def get_label(self, obj):
+        return dict(PlanSectionCompletion.SECTIONS).get(obj.section_id, obj.section_id)
+
+
+class LifeEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LifeEvent
+        exclude = ['user']
+
+
+# â”€â”€â”€ Aggregate: Full Plan Summary â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class PlanSummarySerializer(serializers.Serializer):
+    """
+    Single response aggregating all data needed for the Financial Overview page.
+    """
+    profile = UserProfileSerializer()
+    rates = RateAssumptionsSerializer()
+    section_completions = PlanSectionCompletionSerializer(many=True)
+    projection = NetWorthProjectionSerializer()
+    life_events = LifeEventSerializer(many=True)
+
+    # Computed summary stats
+    total_assets = serializers.DecimalField(max_digits=14, decimal_places=2)
+    total_liabilities = serializers.DecimalField(max_digits=14, decimal_places=2)
+    net_worth = serializers.DecimalField(max_digits=14, decimal_places=2)
+    monthly_income = serializers.DecimalField(max_digits=12, decimal_places=2)
+    monthly_expenses = serializers.DecimalField(max_digits=12, decimal_places=2)
+    monthly_surplus = serializers.DecimalField(max_digits=12, decimal_places=2)
+    plan_completion_pct = serializers.IntegerField()
+    total_sections = serializers.IntegerField()
+    completed_sections = serializers.IntegerField()
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\tests.py =====
+
+from django.test import TestCase
+
+# Create your tests here.
+
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\urls.py =====
+
+"""
+urls.py â€“ Fynnances: My Financial Plan
+=======================================
+URL routing for the My Financial Plan feature.
+"""
+
+from django.urls import path, include
+from rest_framework.routers import DefaultRouter
+from .views import (
+    UserProfileViewSet,
+    RateAssumptionsViewSet,
+    AssetAccountViewSet,
+    DebtViewSet,
+    PropertyViewSet,
+    IncomeStreamViewSet,
+    ExpenseItemViewSet,
+    MoneyFlowViewSet,
+    EstatePlanViewSet,
+    LifeEventViewSet,
+    PlanSummaryViewSet,
+)
+
+# Create router and register viewsets
+router = DefaultRouter()
+router.register(r'profile', UserProfileViewSet, basename='profile')
+router.register(r'rates', RateAssumptionsViewSet, basename='rates')
+router.register(r'asset-accounts', AssetAccountViewSet, basename='asset-accounts')
+router.register(r'debts', DebtViewSet, basename='debts')
+router.register(r'properties', PropertyViewSet, basename='properties')
+router.register(r'income-streams', IncomeStreamViewSet, basename='income-streams')
+router.register(r'expenses', ExpenseItemViewSet, basename='expenses')
+router.register(r'money-flows', MoneyFlowViewSet, basename='money-flows')
+router.register(r'estate-plan', EstatePlanViewSet, basename='estate-plan')
+router.register(r'life-events', LifeEventViewSet, basename='life-events')
+router.register(r'summary', PlanSummaryViewSet, basename='summary')
+
+# URL patterns
+urlpatterns = [
+    path('', include(router.urls)),
+]
+
+# If this is included in a parent urlpatterns as:
+# path('api/plan/', include('myapp.urls')),
+# then the full routes will be:
+#   GET    /api/plan/profile/
+#   GET    /api/plan/rates/
+#   GET    /api/plan/asset-accounts/
+#   POST   /api/plan/asset-accounts/
+#   GET    /api/plan/debts/
+#   POST   /api/plan/debts/
+#   GET    /api/plan/properties/
+#   POST   /api/plan/properties/
+#   GET    /api/plan/income-streams/
+#   POST   /api/plan/income-streams/
+#   GET    /api/plan/expenses/
+#   POST   /api/plan/expenses/
+#   GET    /api/plan/money-flows/
+#   POST   /api/plan/money-flows/
+#   GET    /api/plan/estate-plan/
+#   PUT    /api/plan/estate-plan/
+#   GET    /api/plan/life-events/
+#   POST   /api/plan/life-events/
+#   DELETE /api/plan/life-events/{id}/
+#   GET    /api/plan/summary/
+#   POST   /api/plan/summary/recompute/
+
+===== C:\Users\HomePC\Desktop\fynnances\backend\my_financial_plan\financial_plan\views.py =====
+
+"""
+views.py  â€“  Fynnances: My Financial Plan
+==========================================
+All API endpoints for the Financial Plan feature.
+
+Projection Engine
+â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+The net-worth projection is a deterministic year-by-year simulation:
+
+Year n:
+  assets_n  = Î£ account_i_balance Ã— (1+r_i) + PMT_i   [for each account]
+            + Î£ property_j Ã— (1+appreciation_j)          [real estate]
+  debts_n   = Î£ amortise(debt_k, payment_k)              [loan schedules]
+  net_n     = assets_n - debts_n
+
+Income/expense streams are projected with their own growth rates.
+Surplus = income - expenses is added to a designated savings account each year.
+
+Monte Carlo (retirement_success_probability):
+  1000 simulations, portfolio return drawn from N(Î¼=r, Ïƒ=0.12)
+  Success = portfolio â‰¥ 0 at longevity_age
+"""
+
+from rest_framework import viewsets, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework.permissions import IsAuthenticated
+from django.shortcuts import get_object_or_404
+from django.db.models import Sum
+from datetime import date
+import math
+import random
+
+from .models.models import (
+    UserProfile, RateAssumptions, AssetAccount, Debt,
+    Property, IncomeStream, ExpenseItem, MoneyFlow,
+    EstatePlan, NetWorthProjection, PlanSectionCompletion, LifeEvent,
+)
+from .serializers import (
+    UserProfileSerializer, RateAssumptionsSerializer,
+    AssetAccountSerializer, DebtSerializer, PropertySerializer,
+    IncomeStreamSerializer, ExpenseItemSerializer, MoneyFlowSerializer,
+    EstatePlanSerializer, NetWorthProjectionSerializer,
+    PlanSectionCompletionSerializer, LifeEventSerializer,
+    PlanSummarySerializer,
+)
+
+
+# â”€â”€â”€ Projection Engine â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+def _amortise_balance(balance, annual_rate_pct, monthly_payment):
+    """Return remaining balance after one month of amortisation."""
+    if balance <= 0:
+        return 0
+    monthly_rate = float(annual_rate_pct) / 100 / 12
+    interest = balance * monthly_rate
+    principal = float(monthly_payment) - interest
+    return max(0, balance - principal)
+
+
+def compute_projection(user):
+    """
+    Build year-by-year net-worth projection from current year to longevity_age.
+    Returns list of data-point dicts and summary stats.
+    """
+    today = date.today()
+
+    # Fetch all user data
+    try:
+        profile = user.plan_profile
+    except UserProfile.DoesNotExist:
+        return [], {}
+
+    try:
+        rates = user.rate_assumptions
+    except RateAssumptions.DoesNotExist:
+        rates = None
+
+    r_portfolio  = float(rates.portfolio_return_rate)  / 100 if rates else 0.07
+    r_property   = float(rates.property_appreciation_rate) / 100 if rates else 0.035
+    r_inflation  = float(rates.inflation_rate) / 100 if rates else 0.025
+    r_salary     = float(rates.salary_growth_rate)  / 100 if rates else 0.03
+
+    current_year = today.year
+    current_age  = today.year - profile.birth_year + (today.month - profile.birth_month) / 12
+    retirement_age = float(profile.planned_retirement_age)
+    longevity_age  = profile.longevity_age
+    end_year = current_year + max(0, longevity_age - int(current_age)) + 2
+
+    # Snapshot current balances (mutable dicts so we can step them forward)
+    accounts = [
+        {
+            'id': a.id,
+            'balance': float(a.current_balance),
+            'monthly_contrib': float(a.monthly_contribution),
+            'employer_match': float(a.employer_match_pct) / 100,
+            'r': float(a.custom_return_rate) / 100 if a.custom_return_rate else r_portfolio,
+            'withdrawal_start_age': float(a.withdrawal_start_age) if a.withdrawal_start_age else None,
+            'monthly_withdrawal': float(a.monthly_withdrawal) if a.monthly_withdrawal else 0,
+        }
+        for a in user.asset_accounts.filter(is_active=True)
+    ]
+
+    debts = [
+        {
+            'balance': float(d.current_balance),
+            'rate': float(d.annual_interest_rate),
+            'payment': float(d.minimum_monthly_payment),
+        }
+        for d in user.debts.filter(is_active=True)
+    ]
+
+    properties = [
+        {
+            'id': p.id,
+            'value': float(p.current_value),
+            'r': float(p.custom_appreciation_rate) / 100 if p.custom_appreciation_rate else r_property,
+            'sale_year': p.planned_sale_year,
+            'monthly_net_rental': float(p.monthly_rental_income) - float(p.monthly_rental_expenses),
+        }
+        for p in user.properties.filter(is_active=True)
+    ]
+
+    income_streams = list(user.income_streams.filter(is_active=True))
+    expense_items  = list(user.expenses.filter(is_active=True))
+    money_flows    = list(user.money_flows.filter(is_active=True))
+
+    data_points = []
+    retirement_nw = None
+    peak_nw = 0
+    peak_year = current_year
+
+    for year in range(current_year, end_year + 1):
+        age = current_age + (year - current_year)
+        is_retired = age >= retirement_age
+
+        # â”€â”€ Grow accounts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        for a in accounts:
+            in_withdrawal = a['withdrawal_start_age'] and age >= a['withdrawal_start_age']
+            annual_r = a['r']
+            # Accumulation phase: compound + contributions
+            if not in_withdrawal:
+                contrib = a['monthly_contrib'] * (1 + a['employer_match']) * 12
+                a['balance'] = a['balance'] * (1 + annual_r) + contrib
+            else:
+                # Distribution phase: grow then subtract withdrawals
+                a['balance'] = a['balance'] * (1 + annual_r) - (a['monthly_withdrawal'] * 12)
+                a['balance'] = max(0, a['balance'])
+
+        # â”€â”€ Amortise debts (monthly stepping) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        for d in debts:
+            for _ in range(12):
+                d['balance'] = _amortise_balance(d['balance'], d['rate'], d['payment'])
+
+        # â”€â”€ Grow properties â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        for p in properties:
+            if p['sale_year'] and year >= p['sale_year']:
+                p['value'] = 0
+            else:
+                p['value'] = p['value'] * (1 + p['r'])
+
+        # â”€â”€ Income for this year â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        annual_income = 0
+        for stream in income_streams:
+            start = float(stream.start_age) if stream.start_age else 0
+            end   = float(stream.end_age)   if stream.end_age   else longevity_age
+            if start <= age <= end:
+                years_elapsed = year - current_year
+                growth = float(stream.custom_growth_rate or r_salary * 100) / 100
+                base = float(stream.amount)
+                if stream.frequency == 'monthly':
+                    base *= 12
+                annual_income += base * (1 + growth) ** years_elapsed
+
+        # Add rental income from properties
+        for p in properties:
+            if p['value'] > 0:
+                annual_income += p['monthly_net_rental'] * 12
+
+        # â”€â”€ Expenses for this year â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        annual_expenses = 0
+        for exp in expense_items:
+            start = float(exp.start_age) if exp.start_age else 0
+            end   = float(exp.end_age)   if exp.end_age   else longevity_age
+            if exp.is_retirement_expense and not is_retired:
+                continue
+            if start <= age <= end:
+                years_elapsed = year - current_year
+                infl = float(exp.custom_inflation_rate or r_inflation * 100) / 100
+                base = float(exp.amount)
+                if exp.frequency == 'monthly':
+                    base *= 12
+                annual_expenses += base * (1 + infl) ** years_elapsed
+
+        # Add debt payments to expenses
+        annual_expenses += sum(d['payment'] * 12 for d in debts if d['balance'] > 0)
+
+        # â”€â”€ Compute totals â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        total_investment = sum(a['balance'] for a in accounts)
+        total_property   = sum(p['value'] for p in properties)
+        total_assets     = total_investment + total_property
+        total_debts      = sum(d['balance'] for d in debts)
+        net_worth        = total_assets - total_debts
+        surplus          = annual_income - annual_expenses
+
+        if net_worth > peak_nw:
+            peak_nw   = net_worth
+            peak_year = year
+
+        if abs(age - retirement_age) < 0.6 and retirement_nw is None:
+            retirement_nw = net_worth
+
+        data_points.append({
+            'year':              year,
+            'age':               round(age, 1),
+            'total_assets':      round(total_assets, 2),
+            'total_liabilities': round(total_debts, 2),
+            'net_worth':         round(net_worth, 2),
+            'investment_assets': round(total_investment, 2),
+            'real_estate_value': round(total_property, 2),
+            'total_income':      round(annual_income, 2),
+            'total_expenses':    round(annual_expenses, 2),
+            'annual_surplus':    round(surplus, 2),
+            'is_retirement_year': abs(age - retirement_age) < 0.6,
+        })
+
+    # â”€â”€ Monte Carlo success probability â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # Simplified: simulate portfolio only through retirement years
+    simulations = 500
+    successes = 0
+    retirement_portfolio = sum(a['balance'] for a in accounts)
+    annual_withdrawal_need = float(
+        user.expenses.filter(is_active=True).aggregate(
+            total=Sum('amount')
+        )['total'] or 0
+    ) * 12 * 0.85  # assume 15% income still comes in retirement
+
+    for _ in range(simulations):
+        balance = retirement_portfolio
+        for yr in range(int(longevity_age - retirement_age)):
+            r_sim = random.gauss(r_portfolio, 0.12)
+            balance = balance * (1 + r_sim) - annual_withdrawal_need
+            if balance <= 0:
+                break
+        if balance > 0:
+            successes += 1
+    success_pct = round((successes / simulations) * 100, 1)
+
+    # Detect depletion
+    depleted = any(dp['net_worth'] < 0 for dp in data_points)
+    depletion_age = None
+    if depleted:
+        for dp in data_points:
+            if dp['net_worth'] < 0:
+                depletion_age = dp['age']
+                break
+
+    summary = {
+        'projected_retirement_net_worth':  round(retirement_nw or 0, 2),
+        'projected_peak_net_worth':         round(peak_nw, 2),
+        'projected_peak_year':              peak_year,
+        'retirement_success_probability':   success_pct,
+        'portfolio_depleted':               depleted,
+        'depletion_age':                    depletion_age,
+    }
+
+    return data_points, summary
+
+
+def _sync_section_completions(user):
+    """Recompute and upsert PlanSectionCompletion records."""
+    checks = {
+        'linked_accounts':    (0, 0),   # placeholder â€“ would use OAuth connections table
+        'assets_liabilities': (
+            user.asset_accounts.filter(is_active=True).count() +
+            user.debts.filter(is_active=True).count(),
+            3,
+        ),
+        'property': (
+            user.properties.filter(is_active=True).count(),
+            5,
+        ),
+        'income': (
+            user.income_streams.filter(is_active=True).count(),
+            5,
+        ),
+        'spending': (
+            user.expenses.filter(is_active=True).count(),
+            6,
+        ),
+        'cash_flows': (
+            user.money_flows.filter(is_active=True).count(),
+            5,
+        ),
+        'wealth_transfer': (
+            (1 if hasattr(user, 'estate_plan') else 0),
+            2,
+        ),
+        'return_assumptions': (
+            (1 if hasattr(user, 'rate_assumptions') and user.rate_assumptions.is_complete else 0),
+            1,
+        ),
+    }
+    for section_id, (completed, total) in checks.items():
+        obj, _ = PlanSectionCompletion.objects.get_or_create(
+            user=user, section_id=section_id,
+            defaults={'total_items': total, 'completed_items': 0}
+        )
+        obj.total_items = total
+        obj.completed_items = min(completed, total)
+        obj.is_complete = (completed >= total and total > 0)
+        obj.save()
+
+
+# â”€â”€â”€ ViewSets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class UserProfileViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = UserProfileSerializer
+
+    def get_object(self):
+        return get_object_or_404(UserProfile, user=self.request.user)
+
+    def get_queryset(self):
+        return UserProfile.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class RateAssumptionsViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = RateAssumptionsSerializer
+
+    def get_object(self):
+        obj, _ = RateAssumptions.objects.get_or_create(user=self.request.user)
+        return obj
+
+    def get_queryset(self):
+        return RateAssumptions.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+    def perform_update(self, serializer):
+        instance = serializer.save()
+        instance.is_complete = True
+        instance.save()
+
+
+class AssetAccountViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = AssetAccountSerializer
+
+    def get_queryset(self):
+        return AssetAccount.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class DebtViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = DebtSerializer
+
+    def get_queryset(self):
+        return Debt.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class PropertyViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = PropertySerializer
+
+    def get_queryset(self):
+        return Property.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class IncomeStreamViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = IncomeStreamSerializer
+
+    def get_queryset(self):
+        return IncomeStream.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class ExpenseItemViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = ExpenseItemSerializer
+
+    def get_queryset(self):
+        return ExpenseItem.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class MoneyFlowViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = MoneyFlowSerializer
+
+    def get_queryset(self):
+        return MoneyFlow.objects.filter(user=self.request.user, is_active=True)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class EstatePlanViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = EstatePlanSerializer
+
+    def get_object(self):
+        obj, _ = EstatePlan.objects.get_or_create(user=self.request.user)
+        return obj
+
+    def get_queryset(self):
+        return EstatePlan.objects.filter(user=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+class LifeEventViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsAuthenticated]
+    serializer_class = LifeEventSerializer
+
+    def get_queryset(self):
+        return LifeEvent.objects.filter(user=self.request.user).order_by('event_year')
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
+# â”€â”€â”€ Plan Summary (Main Overview) View â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+class PlanSummaryViewSet(viewsets.ViewSet):
+    """
+    GET  /api/plan/summary/          â†’ Full plan summary with projection
+    POST /api/plan/summary/recompute/ â†’ Force recompute of projection
+    """
+    permission_classes = [IsAuthenticated]
+
+    def list(self, request):
+        user = request.user
+        _sync_section_completions(user)
+
+        # Aggregate assets & liabilities
+        total_assets = float(
+            AssetAccount.objects.filter(user=user, is_active=True)
+            .aggregate(total=Sum('current_balance'))['total'] or 0
+        )
+        property_value = float(
+            Property.objects.filter(user=user, is_active=True)
+            .aggregate(total=Sum('current_value'))['total'] or 0
+        )
+        total_assets += property_value
+
+        total_liabilities = float(
+            Debt.objects.filter(user=user, is_active=True)
+            .aggregate(total=Sum('current_balance'))['total'] or 0
+        )
+
+        # Monthly income (all active streams, normalised to monthly)
+        monthly_income = 0
+        for stream in user.income_streams.filter(is_active=True):
+            if stream.frequency == 'monthly':
+                monthly_income += float(stream.amount)
+            elif stream.frequency == 'annual':
+                monthly_income += float(stream.amount) / 12
+
+        # Monthly expenses
+        monthly_expenses = 0
+        for exp in user.expenses.filter(is_active=True):
+            if exp.frequency == 'monthly':
+                monthly_expenses += float(exp.amount)
+            elif exp.frequency == 'annual':
+                monthly_expenses += float(exp.amount) / 12
+        # Add minimum debt payments
+        monthly_expenses += float(
+            Debt.objects.filter(user=user, is_active=True)
+            .aggregate(total=Sum('minimum_monthly_payment'))['total'] or 0
+        )
+
+        # Section completions
+        _sync_section_completions(user)
+        sections = PlanSectionCompletion.objects.filter(user=user)
+        completed_sections = sections.filter(is_complete=True).count()
+        total_sections = sections.count()
+
+        # Projection
+        try:
+            proj_obj = user.nw_projection
+            projection_data = proj_obj.projection_data
+        except NetWorthProjection.DoesNotExist:
+            projection_data = []
+            proj_obj = None
+
+        # Profile & rates
+        try:
+            profile = user.plan_profile
+        except UserProfile.DoesNotExist:
+            profile = None
+
+        try:
+            rates_obj = user.rate_assumptions
+        except RateAssumptions.DoesNotExist:
+            rates_obj = None
+
+        life_events = LifeEvent.objects.filter(user=user).order_by('event_year')
+
+        response_data = {
+            'profile':           UserProfileSerializer(profile).data if profile else None,
+            'rates':             RateAssumptionsSerializer(rates_obj).data if rates_obj else None,
+            'section_completions': PlanSectionCompletionSerializer(sections, many=True).data,
+            'projection':        NetWorthProjectionSerializer(proj_obj).data if proj_obj else None,
+            'projection_data':   projection_data,
+            'life_events':       LifeEventSerializer(life_events, many=True).data,
+            'total_assets':      round(total_assets, 2),
+            'total_liabilities': round(total_liabilities, 2),
+            'net_worth':         round(total_assets - total_liabilities, 2),
+            'monthly_income':    round(monthly_income, 2),
+            'monthly_expenses':  round(monthly_expenses, 2),
+            'monthly_surplus':   round(monthly_income - monthly_expenses, 2),
+            'plan_completion_pct': round((completed_sections / total_sections * 100) if total_sections else 0),
+            'total_sections':    total_sections,
+            'completed_sections': completed_sections,
+        }
+        return Response(response_data)
+
+    @action(detail=False, methods=['post'])
+    def recompute(self, request):
+        """Force re-run the projection engine and persist results."""
+        user = request.user
+        data_points, summary = compute_projection(user)
+
+        proj, _ = NetWorthProjection.objects.get_or_create(user=user)
+        proj.projection_data = data_points
+        proj.projected_retirement_net_worth = summary.get('projected_retirement_net_worth')
+        proj.projected_peak_net_worth        = summary.get('projected_peak_net_worth')
+        proj.projected_peak_year             = summary.get('projected_peak_year')
+        proj.retirement_success_probability  = summary.get('retirement_success_probability')
+        proj.portfolio_depleted              = summary.get('portfolio_depleted', False)
+        proj.depletion_age                   = summary.get('depletion_age')
+        proj.save()
+
+        return Response({
+            'message': 'Projection recomputed successfully',
+            'summary': summary,
+            'data_points_count': len(data_points),
+        })
